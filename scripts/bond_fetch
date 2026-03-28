@@ -1,0 +1,113 @@
+#!/bin/bash
+
+# both in %
+tax_rate=19
+commission_rate=0.19
+
+fetch_bondlist() {
+  BOND_KIND=$1 python -c '
+  import sys, os
+  from playwright.sync_api import sync_playwright
+
+  with sync_playwright() as p:
+      browser = p.firefox.launch(headless=True)
+      page = browser.new_page()
+      page.goto("https://gpwcatalyst.pl/notowania-obligacji-obligacje-" + os.environ["BOND_KIND"])
+      with page.expect_download() as download_info:
+          page.click("#cLabel1")
+      with open(download_info.value.path(), "rb") as f:
+          sys.stdout.buffer.write(f.read())
+      browser.close()
+  ' | filter_iliquid
+  
+}
+
+
+filter_iliquid() {
+  # TODO: finalize this proto:
+  # xlsx2csv -d ';' --floatformat '%.4f' -m --no-line-breaks ../Obligacje\ skarbowe_PLN\(1\).xlsx | sed 's/ \+/ /g' | awk -F';' -vOFS=';' '{sub(/ .*/, "", $2)} $1!=""{issuer=$1} $1==""{$1=issuer}1' | awk -F';' -vOFS=';' '/GPW/' | wc -l
+  # 
+  xlsx2csv -d ';' --floatformat '%.4f' -m --no-line-breaks Obligacje\ skarbowe_PLN.xlsx |                                                        0s
+  sed 's/ \+/ /g' |
+  awk -F';' -vOFS=';' '{sub(/ .*/, "", $2)} $1!=""{issuer=$1} $1==""{$1=issuer}1' |
+  awk -F';' -vOFS=';' -vminDate="$(date -d "-7days" "+%y-%m-%d")" '/GPW/ && $9!="-" { split($9,s,"-"); date=s[3]"-"s[1]"-"s[2]; if(date>=minDate) print $1, $2, date }' | uniq | wc -l
+}
+
+fetch_quote() {
+  # NOTE: I'm testing it when market is closed and I'm not sure about API format when it is open
+  quote=$(curl -s "https://bossa.pl/fl_api/API/GPW/v2/Q/C/_cat_name/$1" | jq '._d[0]._t[0]')
+  # Yeah, I could simply pipe it but intermediate var is handy for debug and other fiddling
+  jq -r '._ask_size, ._quote, ._volume' <<< "$quote"
+  # obligacje.pl also posts quotes but:
+  # - there is only "last paid price"
+  # - it is often outdated >1d
+  # - there is no volume
+}
+
+fetch_bondinfo() {
+  # info=$(curl -s 'https://obligacje.pl/ajax/kalkulatorDane.php' \
+  #  --data "dane=kal_kod_obligacji=$1" \
+  #  --data "kal_kurs_ostatniej_transakcji=$2" \
+  #  --data "kal_podatek_dochodowy=$3" \
+  #  --data "kal_prowizja_maklerska=$4" \
+  #  --data "kal_dzien_dokonania_transakcji=$(date +%F)") # for now current day is fine
+
+   info=$(curl -s 'https://obligacje.pl/ajax/kalkulatorDane.php' \
+   --data-raw "dane=kal_emitent=wybierz%26kal_kod_obligacji=$1%26kal_kurs_ostatniej_transakcji=$2%26kal_prowizja_maklerska=$4%26kal_podatek_dochodowy=$3%26kal_dzien_dokonania_transakcji=$(date +%F)")
+
+
+   jq -r '
+   .kal_data_wykupu_obligacji, .kal_wartosc_nominalna_obligacji, .kal_oprocentowanie_biezace,
+   .kal_rentownosc_do_wykupu_brutto, .kal_rentownosc_do_wykupu_netto, .kal_cena_rozliczeniowa
+   ' <<< "$info"
+}
+
+fetch_minor_bondinfo() {
+  # yeah, I would prefer not to parse html :/
+  html=$(curl -s "https://obligacje.pl/pl/obligacja/$1")
+  pup ':contains("Dni wypłaty odsetek") + div li text{}' <<< "$html"| sort | awk '$1 >= strftime("%F") { print; exit}' # next payday
+  pup 'table a.nazwa-emitenta text{}' <<< "$html"
+}
+
+print_header() {
+  # printf "EMITENT\tTICKER\tWOLUMEN\tYTM_ASK\tYTM_NETTO_ASK\tYTM_LAST\tYTM_NETTO_LAST\tDATA_WYKUPU\tCENA_ROZLICZENIOWA\tWYPŁATA_ODSETEK\tSTOPA_ODSETEK\tASK\tOSTATNIA CENA\n"
+  printf "EMITENT\tTICKER\tWOLUMEN\tYTM_ASK\tYTM_NETTO_ASK\tYTM_LAST\\tDATA_WYKUPU\tCENA_ROZLICZENIOWA\tWYPŁATA_ODSETEK\tSTOPA_ODSETEK\tASK\tOSTATNIA CENA\n"
+  # printf "emitent\tticker\twolumen\tYTM\tYTM netto\tdata wykupu\tcena rozliczeniowa\twypłata odsetek\tstopa odsetek\n"
+}
+
+dashify() {
+  # replace empty records with "-"
+  awk -F '\t' -vOFS='\t' '{for(i=1;i<=NF;++i) if($i ~ /^$/) $i="-"}1'
+}
+
+# potential todo:
+# - scanner (would have to do some prefiltering on some kind of batch data (e.g. https://obligacje.pl/pl/narzedzia/wyszukiwarka-obligacji-notowanych or https://gpwcatalyst.pl/statystyki or https://gpwcatalyst.pl/statystyki-skaner-rentownosci ) to avoid request flood)
+# - zmienne bondy
+# - typ oprocentowania
+# - last buy date
+# 
+summarize_bond() {
+  ticker=$1
+  read -r -d '\n' ask last_price volume <<< "$(fetch_quote "$ticker")"
+  read -r -d '\n' interest_next_payday issuer <<< "$(fetch_minor_bondinfo "$ticker")"
+  if printf "%s %s" "$ask" "$volume" | grep -q "null"; then
+    printf "%s\t%s\t-\t-\t-\t-\t-\t-\t-\n" "$issuer" "$ticker"
+  else
+    read -r -d '\n' maturity_date nominal_val coupon ytm_ask ytm_ask_netto dirty_price_ask <<< "$(fetch_bondinfo "$ticker" "$ask" "$tax_rate" "$commission_rate")"
+    read -r -d '\n' _ _ _ ytm_last ytm_last_netto _ <<< "$(fetch_bondinfo "$ticker" "$last_price" "$tax_rate" "$commission_rate")"
+    coupon_to_price=$(bc <<< "scale=2; $coupon * $nominal_val / ($ask / 100 * $nominal_val)")
+    # coupon_to_dirty_price=$(bc <<< "scale=2; $coupon * $nominal_val / $dirty_price")
+    # printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$issuer" "$ticker" "$volume" "$ytm_ask" "$ytm_ask_netto" "$ytm_last" "$ytm_last_netto" "$maturity_date" "$dirty_price_ask" "$interest_next_payday" "$coupon_to_price" "$ask" "$last_price" | dashify
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$issuer" "$ticker" "$volume" "$ytm_ask" "$ytm_ask_netto" "$ytm_last" "$maturity_date" "$dirty_price_ask" "$interest_next_payday" "$coupon_to_price" "$ask" "$last_price" | dashify
+  fi
+}
+
+
+summarize_bonds() {
+  print_header
+  for i in "$@"; do
+      summarize_bond "$i"
+  done
+}
+
+summarize_bonds "$@"
